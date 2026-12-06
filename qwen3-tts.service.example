@@ -4,7 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=your_system_username
+User=<USER>
+Environment=HF_HUB_OFFLINE=1
 Environment=PYTHONUNBUFFERED=1
 # Seconds idle before the model is released from VRAM (0 = never)
 Environment=QWEN_TTS_IDLE_SECONDS=300

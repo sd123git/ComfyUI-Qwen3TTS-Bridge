@@ -41,7 +41,7 @@ import torch
 
 import folder_paths
 
-QWEN_PY = os.environ.get("QWEN_TTS_PYTHON", "<TTS_ENV>/bin/python")
+QWEN_PY = os.environ.get("QWEN_TTS_PYTHON", os.path.expanduser("~/qwen3-tts-env/bin/python"))
 WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tts_worker.py")
 QWEN_DIR = os.path.join(folder_paths.models_dir, "qwen-tts")
 MODELS_DIR = os.path.join(QWEN_DIR, "Qwen")
@@ -91,11 +91,27 @@ def _model_dir(model, model_path=""):
     return os.path.join(MODELS_DIR, model)
 
 
+AUDIO_EXTS = (".wav", ".flac")  # lossless only: lossy artifacts get cloned into the voice
+
+
 def _list_voices():
+    """Library voices by file name, then voices in ComfyUI's input folder by relative path
+    (e.g. 'Betty/Betty_02.wav'). In input/, only audio with a same-name .txt transcript counts
+    as a voice, so ordinary audio files don't flood the list."""
     try:
-        names = sorted(f for f in os.listdir(VOICES_DIR) if f.lower().endswith(".wav"))
+        names = sorted(f for f in os.listdir(VOICES_DIR) if f.lower().endswith(AUDIO_EXTS))
     except FileNotFoundError:
         names = []
+    input_dir = folder_paths.get_input_directory()
+    found = []
+    for root, dirs, files in os.walk(input_dir):
+        depth = os.path.relpath(root, input_dir).count(os.sep)
+        dirs[:] = [d for d in dirs if not d.startswith(".")] if depth < 3 else []
+        lower = {f.lower() for f in files}
+        for f in files:
+            if f.lower().endswith(AUDIO_EXTS) and os.path.splitext(f)[0].lower() + ".txt" in lower:
+                found.append(os.path.relpath(os.path.join(root, f), input_dir).replace(os.sep, "/"))
+    names += sorted(found, key=str.lower)
     return names or [NO_VOICES]
 
 
@@ -121,21 +137,37 @@ def _load_wav_np(path):
     return data.reshape(-1, channels).T, sr  # [C, T]
 
 
+def _load_audio_any(path):
+    """WAV or FLAC -> float32 [C, T]. Uses soundfile when ComfyUI has it, so 24-bit and float WAVs work."""
+    try:
+        import soundfile as sf
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+        return data.T, sr
+    except ImportError:
+        pass
+    if path.lower().endswith(".wav"):
+        return _load_wav_np(path)
+    import torchaudio
+    wav, sr = torchaudio.load(path)
+    return wav.numpy(), sr
+
+
 def _to_audio(data, sr):
     return {"waveform": torch.from_numpy(np.ascontiguousarray(data, dtype=np.float32)).unsqueeze(0),
             "sample_rate": int(sr)}
 
 
 def _prepare_ref(audio, max_seconds):
-    """ComfyUI AUDIO -> mono int16 PCM, trimmed to max_seconds."""
+    """ComfyUI AUDIO -> (mono int16 PCM trimmed to max_seconds, sample rate, original seconds)."""
     wav = audio["waveform"]
     if wav.dim() == 3:
         wav = wav[0]
     mono = wav.float().mean(dim=0).clamp(-1.0, 1.0).cpu().numpy()
     sr = int(audio["sample_rate"])
+    original = len(mono) / float(sr)
     if max_seconds and max_seconds > 0:
         mono = mono[: int(max_seconds * sr)]
-    return (mono * 32767.0).astype(np.int16), sr
+    return (mono * 32767.0).astype(np.int16), sr, original
 
 
 def _save_pcm(pcm, sr, path):
@@ -147,21 +179,120 @@ def _save_pcm(pcm, sr, path):
         w.writeframes(pcm.tobytes())
 
 
-def _next_name(base):
-    i = 1
-    while os.path.exists(os.path.join(VOICES_DIR, f"{base}_{i:02d}.wav")):
-        i += 1
-    return f"{base}_{i:02d}"
+def _roots():
+    """Folders voices may be read from or saved to: ComfyUI's input folder and the voice library."""
+    return [os.path.realpath(folder_paths.get_input_directory()), os.path.realpath(VOICES_DIR)]
 
 
-def _voice_from_audio(audio, ref_text, x_vector_only, max_seconds, name="", save=False, increment=False):
-    pcm, sr = _prepare_ref(audio, max_seconds)
+def _inside_roots(path):
+    rp = os.path.realpath(path)
+    return any(rp == r or rp.startswith(r + os.sep) for r in _roots())
+
+
+def _ci_join(base, rel):
+    """Join rel onto base, reusing existing folders whose names differ only in case,
+    so 'george' lands in an existing 'George' folder instead of making a second one."""
+    cur = base
+    for part in [p for p in re.split(r"[\\/]+", rel) if p not in ("", ".")]:
+        nxt = os.path.join(cur, part)
+        if part != ".." and not os.path.exists(nxt):
+            try:
+                for f in os.listdir(cur):
+                    if f.lower() == part.lower() and os.path.isdir(os.path.join(cur, f)):
+                        nxt = os.path.join(cur, f)
+                        break
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+        cur = nxt
+    return cur
+
+
+def _find_audio(folder, stem):
+    """stem.wav / stem.flac in folder (or the exact file if stem has an extension), case-insensitive."""
+    names = [stem] if stem.lower().endswith(AUDIO_EXTS) else [stem + e for e in AUDIO_EXTS]
+    try:
+        listing = os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    for n in names:
+        if n in listing and os.path.isfile(os.path.join(folder, n)):
+            return os.path.join(folder, n)
+        for f in listing:
+            if f.lower() == n.lower():
+                return os.path.join(folder, f)
+    return None
+
+
+def _resolve_voice_path(p):
+    """A voice by absolute path, or relative to input/ then the voice library. Extension optional."""
+    p = (p or "").strip()
+    if not p:
+        return None
+    roots = [os.sep] if os.path.isabs(p) else [folder_paths.get_input_directory(), VOICES_DIR]
+    for root in roots:
+        folder = _ci_join(root, os.path.dirname(p))
+        found = _find_audio(folder, os.path.basename(p))
+        if found:
+            if not _inside_roots(found):
+                raise ValueError(f"Qwen3-TTS Bridge: {p} is outside the input folder and the voice library")
+            return found
+    raise ValueError(f"Qwen3-TTS Bridge: voice '{p}' not found in {folder_paths.get_input_directory()} "
+                     f"or {VOICES_DIR}")
+
+
+def _save_folder(save_dir):
+    """Empty = voice library; otherwise relative to input/ (or absolute inside input/ or the library)."""
+    save_dir = (save_dir or "").strip()
+    if not save_dir:
+        return VOICES_DIR
+    root = os.sep if os.path.isabs(save_dir) else folder_paths.get_input_directory()
+    folder = _ci_join(root, save_dir)
+    if not _inside_roots(folder):
+        raise ValueError(f"Qwen3-TTS Bridge: save_dir '{save_dir}' is outside the input folder and the voice library")
+    return folder
+
+
+def _pick_name(folder, name, increment):
+    """Case-insensitive naming. overwrite reuses an existing file's casing; increment strips a
+    trailing _NN from the name and takes the next free number for that base."""
+    name = _safe_name(name)
+    try:
+        stems = [os.path.splitext(f)[0] for f in os.listdir(folder) if f.lower().endswith(AUDIO_EXTS)]
+    except FileNotFoundError:
+        stems = []
+    if not increment:
+        for s in stems:
+            if s.lower() == name.lower():
+                return s
+        return name
+    m = re.match(r"^(.*?)_(\d{2,})$", name)
+    base = m.group(1) if m else name
+    pat = re.compile(re.escape(base.lower()) + r"_(\d{2,})$")
+    best, casing = 0, base
+    for s in stems:
+        pm = pat.match(s.lower())
+        if pm and int(pm.group(1)) >= best:
+            best, casing = int(pm.group(1)), s[: len(base)]
+    return f"{casing}_{best + 1:02d}"
+
+
+def _voice_from_audio(audio, ref_text, x_vector_only, max_seconds, name="", save=False, increment=False,
+                      save_dir=""):
+    pcm, sr, original = _prepare_ref(audio, max_seconds)
+    kept = len(pcm) / float(sr)
+    if kept < original - 0.05 and ref_text.strip() and not x_vector_only:
+        raise ValueError(
+            f"Qwen3-TTS Bridge: the reference is {original:.1f}s but ref_max_seconds is {max_seconds:g}. "
+            "Trimming would cut words the transcript still contains, and the clone would then speak "
+            "the leftover transcript. Set ref_max_seconds to 0, or use a shorter clip or shorter text.")
+    if kept > 20:
+        print(f"[Qwen3-TTS Bridge] note: {kept:.1f}s reference; 5-15 s usually clones best")
     final = _safe_name(name)
     if save:
-        os.makedirs(VOICES_DIR, exist_ok=True)
-        if increment:
-            final = _next_name(final)
-        base = os.path.join(VOICES_DIR, final)
+        folder = _save_folder(save_dir)
+        os.makedirs(folder, exist_ok=True)
+        final = _pick_name(folder, final, increment)
+        base = os.path.join(folder, final)
         path = base + ".wav"
         with open(base + ".txt", "w", encoding="utf-8") as f:
             f.write(ref_text.strip())
@@ -372,7 +503,10 @@ class QwenTTSBridge:
         opt.update(_sampling_inputs())
         return {"required": req, "optional": opt}
 
-    RETURN_TYPES = ("AUDIO",)
+    RETURN_TYPES = ("AUDIO", "STRING")
+    RETURN_NAMES = ("audio", "text")
+    OUTPUT_TOOLTIPS = ("Generated speech.",
+                       "The text spoken, for wiring straight into Make Voice as the transcript.")
     FUNCTION = "run"
     CATEGORY = CATEGORY
 
@@ -382,7 +516,7 @@ class QwenTTSBridge:
             speaker = (kw.get("custom_speaker") or "").strip()
             if not speaker:
                 raise ValueError("Qwen3-TTS Bridge: speaker is 'custom' but custom_speaker is empty")
-        return (_single("custom", kw, speaker=speaker, instruct=kw.get("instruct", "")),)
+        return (_single("custom", kw, speaker=speaker, instruct=kw.get("instruct", "")), kw.get("text", ""))
 
 
 class QwenTTSBridgeVoiceDesign:
@@ -427,8 +561,9 @@ class QwenTTSBridgeVoiceClone:
                                     "tooltip": "The exact words spoken in ref_audio."}),
             "x_vector_only": ("BOOLEAN", {"default": False,
                                           "tooltip": "Speaker embedding only; no ref_text needed, lower quality."}),
-            "ref_max_seconds": ("FLOAT", {"default": 15.0, "min": 0.0, "max": 60.0, "step": 0.5,
-                                          "tooltip": "Trim ref_audio to this length. 0 = no trim."}),
+            "ref_max_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 60.0, "step": 0.5,
+                                          "tooltip": "Trim ref_audio to this length. 0 = no trim. With a transcript, "
+                                                     "trimming is refused if it would cut words."}),
         }
         opt.update(_sampling_inputs())
         # Appended last so saved v0.3 workflows keep their widget positions.
@@ -455,7 +590,7 @@ class QwenTTSBridgeVoiceClone:
                 raise ValueError("Qwen3-TTS Bridge: ref_text is empty. Enter the words spoken in "
                                  "ref_audio, or turn on x_vector_only.")
             voice = _voice_from_audio(kw["ref_audio"], kw.get("ref_text", ""), kw.get("x_vector_only", False),
-                                      kw.get("ref_max_seconds", 15.0))
+                                      kw.get("ref_max_seconds", 0.0))
 
         lp, sp, cp = kw.get("line_pause", 0.0), kw.get("sentence_pause", 0.0), kw.get("comma_pause", 0.0)
         if lp <= 0 and sp <= 0 and cp <= 0:
@@ -485,54 +620,101 @@ class QwenTTSBridgeMakeVoice:
                 "save_to_library": ("BOOLEAN", {"default": False,
                                     "tooltip": f"Save to {VOICES_DIR} for Load Voice."}),
                 "x_vector_only": ("BOOLEAN", {"default": False}),
-                "ref_max_seconds": ("FLOAT", {"default": 15.0, "min": 0.0, "max": 60.0, "step": 0.5,
-                                              "tooltip": "Trim to this length. 0 = no trim."}),
+                "ref_max_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 60.0, "step": 0.5,
+                                              "tooltip": "Trim to this length. 0 = no trim. With a transcript, "
+                                                         "trimming is refused if it would cut words."}),
                 "on_existing": (["increment", "overwrite"], {"default": "increment",
-                                "tooltip": "increment: save as name_01, name_02, ... overwrite: replace name.wav."}),
-            }
+                                "tooltip": "increment: name_01, name_02, ... (a trailing _NN in the name is replaced). "
+                                           "overwrite: replace name.wav. Both ignore upper/lower case."}),
+            },
+            "optional": {
+                "save_dir": ("STRING", {"default": "",
+                             "tooltip": "Empty = voice library. Otherwise a folder inside ComfyUI's input folder, "
+                                        "e.g. 'voices/user123'."}),
+            },
         }
 
-    RETURN_TYPES = (VOICE_TYPE, "STRING")
-    RETURN_NAMES = ("voice", "saved_name")
+    RETURN_TYPES = (VOICE_TYPE, "STRING", "AUDIO")
+    RETURN_NAMES = ("voice", "saved_name", "audio")
+    OUTPUT_TOOLTIPS = ("The voice, for Voice Clone or Role Bank.",
+                       "Where it was saved, as a path Load Voice's voice_path accepts.",
+                       "The reference exactly as saved, for a Preview Audio node.")
     OUTPUT_NODE = True  # runs on its own, without a downstream node
     FUNCTION = "run"
     CATEGORY = CATEGORY
 
     def run(self, audio, ref_text, name, save_to_library, x_vector_only, ref_max_seconds,
-            on_existing="increment"):
+            on_existing="increment", save_dir=""):
         if not x_vector_only and not ref_text.strip():
             raise ValueError("Qwen3-TTS Bridge: ref_text is empty. Enter the words spoken in the audio, "
                              "or turn on x_vector_only.")
         voice = _voice_from_audio(audio, ref_text, x_vector_only, ref_max_seconds, name, save_to_library,
-                                  increment=(on_existing == "increment"))
+                                  increment=(on_existing == "increment"), save_dir=save_dir)
+        saved = ""
+        if save_to_library:
+            if save_dir.strip():  # report the folder as it exists on disk, with its real casing
+                folder = os.path.relpath(os.path.dirname(voice["ref_audio"]), folder_paths.get_input_directory())
+                saved = os.path.join(folder, voice["name"])
+            else:
+                saved = voice["name"]
         print(f"[Qwen3-TTS Bridge] voice '{voice['name']}': {voice['seconds']:.1f}s reference"
               + (f", saved to {voice['ref_audio']}" if save_to_library else ""))
-        return (voice, voice["name"] if save_to_library else "")
+
+        return (voice, saved, _to_audio(*_load_audio_any(voice["ref_audio"])))
 
 
 class QwenTTSBridgeLoadVoice:
     @classmethod
     def INPUT_TYPES(cls):
         voices = _list_voices()
-        return {"required": {"voice_file": (voices, {"default": voices[0],
-                             "tooltip": f"Saved voices in {VOICES_DIR}. A .txt with the same name holds the "
-                                        "transcript. Newly saved voices appear after a refresh (press R)."})}}
+        return {
+            "required": {"voice_file": (voices, {"default": voices[0],
+                         "tooltip": "Library voices by name, then voices in ComfyUI's input folder by path. "
+                                    "The list updates when ComfyUI reloads node definitions; "
+                                    "voice_path always reads what is on disk now."})},
+            "optional": {"voice_path": ("STRING", {"default": "",
+                         "tooltip": "Overrides the dropdown. A voice name or .wav path, relative to ComfyUI's input "
+                                    "folder or the voice library, e.g. 'voices/user123/ryan_amazed'. "
+                                    "Case-insensitive; always reads what is on disk now."})},
+        }
 
-    RETURN_TYPES = (VOICE_TYPE, "AUDIO", "STRING")
-    RETURN_NAMES = ("voice", "audio", "ref_text")
+    RETURN_TYPES = (VOICE_TYPE, "AUDIO", "STRING", "STRING")
+    RETURN_NAMES = ("voice", "audio", "ref_text", "name")
+    OUTPUT_TOOLTIPS = ("The voice, for Voice Clone or Role Bank.",
+                       "The reference audio, for a Preview Audio node.",
+                       "The transcript saved with the voice.",
+                       "The voice's name, for a Role Bank role_name input.")
     FUNCTION = "run"
     CATEGORY = CATEGORY
 
     @classmethod
-    def IS_CHANGED(cls, voice_file):
-        path = os.path.join(VOICES_DIR, voice_file)
-        txt = os.path.splitext(path)[0] + ".txt"
-        return tuple(os.path.getmtime(p) if os.path.exists(p) else 0 for p in (path, txt))
+    def VALIDATE_INPUTS(cls, voice_file):
+        # Skips the dropdown's built-in "value not in list" check, so a stale list never blocks a run.
+        return True
 
-    def run(self, voice_file):
+    @staticmethod
+    def _path(voice_file, voice_path):
+        found = _resolve_voice_path(voice_path)
+        if found:
+            return found
         if voice_file == NO_VOICES:
-            raise ValueError(f"Qwen3-TTS Bridge: no saved voices in {VOICES_DIR}")
-        path = os.path.join(VOICES_DIR, voice_file)
+            raise ValueError(f"Qwen3-TTS Bridge: no saved voices in {VOICES_DIR}; set voice_path")
+        # Plain names are library voices; 'Folder/name.wav' entries are in the input folder.
+        found = None if "/" in voice_file else _find_audio(VOICES_DIR, voice_file)
+        return found or _resolve_voice_path(voice_file)
+
+    @classmethod
+    def IS_CHANGED(cls, voice_file, voice_path=""):
+        try:
+            path = cls._path(voice_file, voice_path)
+        except ValueError:
+            return float("nan")  # always re-run, so the error shows
+        txt = os.path.splitext(path)[0] + ".txt"
+        return (path,) + tuple(os.path.getmtime(p) if os.path.exists(p) else 0 for p in (path, txt))
+
+    def run(self, voice_file, voice_path=""):
+        path = self._path(voice_file, voice_path)
+        voice_file = os.path.basename(path)
         txt = os.path.splitext(path)[0] + ".txt"
         ref_text = ""
         if os.path.exists(txt):
@@ -541,18 +723,22 @@ class QwenTTSBridgeLoadVoice:
         x_only = not ref_text
         if x_only:
             print(f"[Qwen3-TTS Bridge] {voice_file}: no transcript found, using x_vector_only")
-        data, sr = _load_wav_np(path)
+        data, sr = _load_audio_any(path)
         voice = {"name": os.path.splitext(voice_file)[0], "ref_audio": path, "ref_text": ref_text,
                  "x_vector_only": x_only, "seconds": data.shape[1] / float(sr)}
-        return (voice, _to_audio(data, sr), ref_text)
+        return (voice, _to_audio(data, sr), ref_text, voice["name"])
 
 
 class QwenTTSBridgeRoleBank:
     @classmethod
     def INPUT_TYPES(cls):
-        opt = {}
+        # role_bank is a socket, not a widget, so adding it doesn't shift saved widget values.
+        opt = {"role_bank": (ROLE_BANK_TYPE, {"tooltip": "Optional: chain another Role Bank in. "
+                                                         "Its roles come first; this bank's slots follow."})}
         for i in range(1, 9):
-            opt[f"role_name_{i}"] = ("STRING", {"default": f"Role{i}"})
+            opt[f"role_name_{i}"] = ("STRING", {"default": f"Role{i}",
+                                     "tooltip": f"Leave as Role{i} (or empty) to use the connected voice's name; "
+                                                "type anything else to override it."})
             opt[f"voice_{i}"] = (VOICE_TYPE,)
         return {"required": {}, "optional": opt}
 
@@ -562,15 +748,20 @@ class QwenTTSBridgeRoleBank:
     CATEGORY = CATEGORY
 
     def run(self, **kw):
-        bank = {}
+        bank = dict(kw.get("role_bank") or {})
+        offset = max((v.get("slot", 0) for v in bank.values()), default=0)
         for i in range(1, 9):
             voice = kw.get(f"voice_{i}")
             if voice is None:
                 continue
-            name = (kw.get(f"role_name_{i}") or f"Role{i}").strip()
-            if name in bank:
+            name = (kw.get(f"role_name_{i}") or "").strip()
+            if not name or re.fullmatch(r"role\d+", name, re.IGNORECASE):
+                name = (voice.get("name") or "").strip() or f"Role{i}"
+            if ":" in name or "：" in name:
+                raise ValueError(f"Qwen3-TTS Bridge: role name '{name}' can't contain a colon")
+            if name.lower() in (n.lower() for n in bank):
                 raise ValueError(f"Qwen3-TTS Bridge: role name '{name}' is used twice")
-            bank[name] = {**voice, "slot": i}
+            bank[name] = {**voice, "slot": offset + i}
         if not bank:
             raise ValueError("Qwen3-TTS Bridge: connect at least one voice to the role bank")
         return (bank,)
@@ -587,14 +778,22 @@ _CJK_COMMA = "，；、"
 
 def _parse_script(script, bank):
     items, prev = [], None
+    lookup = {k.lower(): k for k in bank}  # 'ryan:' matches role 'Ryan'
     for n, raw in enumerate(script.splitlines(), 1):
         line = raw.strip()
         if not line:
             continue
         m = _ROLE_RE.match(line)
-        if m and m.group(1).strip() in bank:
-            prev = m.group(1).strip()
+        role = lookup.get(m.group(1).strip().lower()) if m else None
+        if role:
+            prev = role
             items.append((prev, m.group(2).strip()))
+        elif m and not re.search(r"\s", m.group(1).strip()):
+            # 'ryan_amazed_04: ...' with no such role: stop, rather than have the previous
+            # speaker read the name aloud. (Prefixes with spaces, like 'Then he said:', still
+            # count as continuation text.)
+            raise ValueError(f"Qwen3-TTS Bridge: script line {n} names '{m.group(1).strip()}', which isn't "
+                             f"in the role bank. Roles: {', '.join(bank)}")
         elif prev is not None:
             if m:
                 print(f"[Qwen3-TTS Bridge] script line {n}: '{m.group(1).strip()}' is not in the role bank; "
@@ -654,14 +853,21 @@ class QwenTTSBridgeDialogue:
                                       "tooltip": "If > 0, also split at commas and add this silence."}),
         }
         req.update(_run_inputs())
-        return {"required": req, "optional": _sampling_inputs()}
+        opt = _sampling_inputs()
+        # Appended last so saved workflows keep their widget positions.
+        opt["stem_prefix"] = ("STRING", {"default": "audio/",
+                              "tooltip": "Put in front of each stem_name output, for Save Audio's filename_prefix."})
+        return {"required": req, "optional": opt}
 
-    RETURN_TYPES = ("AUDIO",) + ("AUDIO",) * 8 + ("STRING",)
-    RETURN_NAMES = ("audio",) + tuple(f"stem_{i}" for i in range(1, 9)) + ("roles",)
+    RETURN_TYPES = ("AUDIO",) + ("AUDIO",) * 8 + ("STRING",) + ("STRING",) * 8
+    RETURN_NAMES = (("audio",) + tuple(f"stem_{i}" for i in range(1, 9)) + ("roles",)
+                    + tuple(f"stem_name_{i}" for i in range(1, 9)))
     OUTPUT_TOOLTIPS = (("Full mixed dialogue.",)
                        + tuple(f"Role bank slot {i} only: same length as the mix, silent while others speak."
                                for i in range(1, 9))
-                       + ("Which role is on which stem.",))
+                       + ("Which role is on which stem.",)
+                       + tuple(f"stem_prefix + the role name on stem_{i}, for Save Audio's filename_prefix."
+                               for i in range(1, 9)))
     FUNCTION = "run"
     CATEGORY = CATEGORY
 
@@ -679,13 +885,18 @@ class QwenTTSBridgeDialogue:
                                        kw.get("speaker_change_pause", 0.8))
         by_slot = {v.get("slot"): name for name, v in bank.items()}
         silent = np.zeros_like(mix)
-        outs, labels = [], []
+        prefix = kw.get("stem_prefix", "audio/") or ""
+        outs, labels, names = [], [], []
         for i in range(1, 9):
             name = by_slot.get(i)
             outs.append(_to_audio(stems.get(name, silent)[None, :], sr))
+            names.append(prefix + _safe_name(name or f"stem_{i}"))
             if name:
                 labels.append(f"stem_{i}: {name}")
-        return (_to_audio(mix[None, :], sr), *outs, "\n".join(labels))
+        extra = sorted(s for s in by_slot if s > 8)
+        if extra:
+            labels.append("no stem output (only 8): " + ", ".join(by_slot[s] for s in extra))
+        return (_to_audio(mix[None, :], sr), *outs, "\n".join(labels), *names)
 
 
 NODE_CLASS_MAPPINGS = {
